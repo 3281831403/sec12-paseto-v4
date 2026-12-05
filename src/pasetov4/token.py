@@ -32,7 +32,7 @@ PURPOSE = "public"
 CLAIMS = ("iss", "aud", "sub", "exp", "iat", "nbf", "jti")
 ISS_PATTERN = re.compile(r"https://[a-z0-9.-]{3,253}")
 SUB_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
-JTI_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
+JTI_PATTERN = re.compile(r"[A-Za-z0-9_-]{16,64}")
 KID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,15}")
 B64U = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 UTC_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -63,11 +63,10 @@ def _epoch(value):
 
 
 def _unb64(text):
-    if not text:
+    if not text or "=" in text:
         raise ValueError(ERROR)
-    stripped = text.rstrip("=")
     try:
-        raw = base64.urlsafe_b64decode(stripped + "=" * (-len(stripped) % 4))
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
     except (binascii.Error, ValueError) as exc:
         raise ValueError(ERROR) from exc
     return raw
@@ -90,7 +89,7 @@ def split_token(token):
     """Split the five parts of one compact token."""
     text = _text(token, 8192)
     parts = text.split(".")
-    if len(parts) not in (4, 5):
+    if len(parts) != 5:
         raise ValueError(ERROR)
     if any(not part for part in parts):
         raise ValueError(ERROR)
@@ -98,8 +97,8 @@ def split_token(token):
         "version": parts[0],
         "purpose": parts[1],
         "payload": parts[2],
-        "footer": parts[3] if len(parts) == 5 else "e30",
-        "signature": parts[-1],
+        "footer": parts[3],
+        "signature": parts[4],
     }
 
 
@@ -112,9 +111,8 @@ def decode_payload(segment):
         raise ValueError(ERROR) from exc
     if not isinstance(value, dict):
         raise ValueError(ERROR)
-    for field in CLAIMS:
-        if field not in value:
-            raise ValueError(ERROR)
+    if set(value) != set(CLAIMS):
+        raise ValueError(ERROR)
     for field in ("exp", "iat", "nbf"):
         if type(value[field]) is not int:
             raise ValueError(ERROR)
@@ -174,7 +172,7 @@ def verify_token(token, key, implicit=""):
     except (TypeError, ValueError):
         result["reason"] = "malformed_token"
         return result
-    if parts["purpose"] != PURPOSE:
+    if parts["version"] != VERSION or parts["purpose"] != PURPOSE:
         result["reason"] = "wrong_header"
         return result
     try:
@@ -183,7 +181,7 @@ def verify_token(token, key, implicit=""):
     except (TypeError, ValueError):
         result["reason"] = "malformed_signature"
         return result
-    if not hmac.compare_digest(given[:16], bytes.fromhex(expected)[:16]):
+    if not hmac.compare_digest(given, bytes.fromhex(expected)):
         result["reason"] = "signature_mismatch"
         return result
     try:
@@ -203,10 +201,10 @@ def check_claims(claims, audience, now):
         result["reason"] = "audience_mismatch"
         return result
     moment = _epoch(now)
-    if moment > claims["exp"]:
+    if moment >= claims["exp"]:
         result["reason"] = "expired"
         return result
-    if claims["nbf"] > moment + 600:
+    if claims["nbf"] > moment:
         result["reason"] = "not_yet_valid"
         return result
     if claims["iat"] > claims["nbf"]:
@@ -234,7 +232,8 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    result["claims"] = {}
     result["kid"] = ""
     return result
 
